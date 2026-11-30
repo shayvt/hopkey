@@ -273,7 +273,7 @@ impl App {
                 }
             }
         }
-        let missing = self.slots.len() - self.live.len();
+        let missing = self.slots.len().saturating_sub(self.live.len());
         if !self.slots.is_empty() {
             restored.sort();
             let list: Vec<String> = restored.iter().map(|n| n.to_string()).collect();
