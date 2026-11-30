@@ -15,9 +15,13 @@ a tray icon, notification toasts, and a small slot list.
 | `Alt+Shift+1` … `9` | Bind the focused window to slot N                      |
 | `Alt+Shift+0`     | Open / close the slot list                               |
 
-In the slot list: `Enter` or double-click jumps, `1`–`9` jumps to that slot,
-`Delete` clears the selected slot, `Esc` closes. The list closes itself when it
-loses focus. Left-click the tray icon to open it too.
+The slot list is a small command-palette popup: each bound slot shows the app's
+icon, its title key, the full title, and whether the window is open (green dot) or
+closed and waiting to be restored (dimmed). In it: `1`–`9` or a click jumps,
+`↑`/`↓`/`Home`/`End` select, `Enter` jumps to the selection, `Delete` unbinds it,
+`Esc` closes. It closes itself when it loses focus. Left-click the tray icon to open
+it too. It follows the Windows light/dark app theme (Settings → Personalization →
+Colors), switching live, and scales per monitor DPI.
 
 The bind combination is always the jump modifier plus `Shift`. The modifier is
 configurable (see below). `Win+N` is possible but collides with the Windows taskbar
@@ -100,6 +104,22 @@ cargo build --release
 
 Builds with either the MSVC or GNU Rust toolchain. To start with Windows, put a
 shortcut to `hopkey.exe` in `shell:startup`.
+
+## Tests
+
+```powershell
+cargo test                      # unit tests; end-to-end tests skip themselves
+```
+
+The end-to-end suite (`tests/e2e.rs`) runs the real `hopkey.exe` against fake app
+windows (`examples/fakeapp.rs`) and drives it with real keystrokes and clicks. It
+takes over focus, Alt+1..9 and briefly the light/dark theme, so it only runs when
+`HOPKEY_E2E=1`. CI runs it on every PR and uploads slot-list screenshots. Locally,
+quit your own hopkey and keep hands off while it runs:
+
+```powershell
+cargo build --example fakeapp; $env:HOPKEY_E2E=1; cargo test --test e2e -- --test-threads=1
+```
 
 ## Known limits
 

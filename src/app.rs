@@ -304,21 +304,72 @@ impl App {
         }
     }
 
+    /// Display name for a slot: the title key, or the app name for process-only apps.
+    fn label(&self, s: &SavedSlot) -> String {
+        let key = s.title_match.clone().unwrap_or_else(|| matcher::title_key(&s.title));
+        if key.is_empty() || self.settings.is_process_only(&s.exe) {
+            s.exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()
+        } else {
+            key
+        }
+    }
+
     /// Rows for the slot list window, one per slot 1..9.
-    pub fn rows(&mut self) -> Vec<String> {
+    pub fn rows(&mut self) -> Vec<Row> {
         (1..=9u8)
             .map(|n| {
                 let state = if !self.slots.contains_key(&n) {
-                    ""
+                    SlotState::Empty
                 } else if self.live_hwnd(n).is_some() {
-                    "open"
+                    SlotState::Open
                 } else {
-                    "not open"
+                    SlotState::Closed
                 };
-                let title = self.slots.get(&n).map(|s| win::truncate(&s.title, 70)).unwrap_or_default();
-                let exe = self.slots.get(&n).map(|s| s.exe.clone()).unwrap_or_else(|| "\u{2014}".into());
-                format!("{n}\t{exe}\t{state}\t{title}")
+                let s = self.slots.get(&n);
+                let label = s.map(|s| self.label(s)).unwrap_or_default();
+                Row {
+                    n,
+                    state,
+                    label,
+                    exe: s.map(|s| s.exe.clone()).unwrap_or_default(),
+                    title: s.map(|s| s.title.clone()).unwrap_or_default(),
+                }
             })
             .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SlotState {
+    Empty,
+    Open,
+    Closed,
+}
+
+impl SlotState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SlotState::Empty => "empty",
+            SlotState::Open => "open",
+            SlotState::Closed => "closed",
+        }
+    }
+}
+
+/// One slot as shown in the slot list.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub n: u8,
+    pub state: SlotState,
+    /// Short name to show for the slot: its title key, or the app name.
+    pub label: String,
+    pub exe: String,
+    pub title: String,
+}
+
+impl Row {
+    /// Stable machine-readable form for the test log: `n|state|exe|title`.
+    pub fn log_form(&self) -> String {
+        format!("{}|{}|{}|{}", self.n, self.state.as_str(), self.exe, self.title)
     }
 }
