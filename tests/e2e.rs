@@ -3,7 +3,9 @@
 
 mod common;
 use common::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_MENU, VK_RETURN, VK_SHIFT, VK_UP,
+};
 
 const CTRL_ALT_SHIFT: &[VIRTUAL_KEY] = &[VK_CONTROL, VK_MENU, VK_SHIFT];
 const DIGIT_1: VIRTUAL_KEY = VIRTUAL_KEY(b'1' as u16);
@@ -374,4 +376,71 @@ fn hotkeys_taken_by_another_app_are_reported() {
     let second = Hopkey::start_allowing_hotkey_failures();
     assert!(second.failed_hotkeys().contains("Alt+1"), "failed: {}", second.failed_hotkeys());
     assert!(second.wait_toast("Some hotkeys are taken").contains("Alt+1"));
+}
+
+// ---------- Slot list: mouse, navigation, theme ----------
+
+#[test]
+fn slot_list_click_jumps() {
+    let Some(_desk) = desktop() else { return };
+    let hk = Hopkey::start();
+    let a = hk.fake("fakeapp.exe", "a.rs - alpha - Fake");
+    a.focus();
+    chord(ALT_SHIFT, b'3');
+    hk.wait_toast("Bound to slot 3");
+    open_slot_list(&hk);
+    let (l, t, r, b) = hk.slot_row_rect(3);
+    click((l + r) / 2, (t + b) / 2);
+    wait_until("clicked row jumps", || a.is_foreground());
+    assert!(hk.events().iter().any(|e| e[0] == "slotlist_click" && e[1] == "3"));
+}
+
+#[test]
+fn slot_list_arrow_keys_move_selection() {
+    let Some(_desk) = desktop() else { return };
+    let hk = Hopkey::start();
+    let a = hk.fake("fakeapp.exe", "a.rs - alpha - Fake");
+    a.focus();
+    open_slot_list(&hk);
+    let last_select = || hk.events().into_iter().filter(|e| e[0] == "slotlist_select").last().map(|e| e[1].clone());
+    press(VK_END);
+    wait_until("End selects slot 9", || last_select().as_deref() == Some("9"));
+    press(VK_UP);
+    wait_until("Up selects slot 8", || last_select().as_deref() == Some("8"));
+    press(VK_HOME);
+    wait_until("Home selects slot 1", || last_select().as_deref() == Some("1"));
+}
+
+#[test]
+fn slot_list_follows_system_theme_live() {
+    let Some(_desk) = desktop() else { return };
+    let theme = AppTheme::set(true);
+    let hk = Hopkey::start();
+    let code = hk.fake("Code.exe", "main.rs - hopkey - Visual Studio Code");
+    code.focus();
+    chord(ALT_SHIFT, b'1');
+    hk.wait_toast("Bound to slot 1");
+    let chrome = hk.fake("chrome.exe", "Inbox - Google Chrome");
+    chrome.focus();
+    chord(ALT_SHIFT, b'2');
+    hk.wait_toast("Bound to slot 2");
+    let notes = hk.fake("Notepad.exe", "notes.txt - Notepad");
+    notes.focus();
+    chord(ALT_SHIFT, b'3');
+    hk.wait_toast("Bound to slot 3");
+    notes.close();
+    code.focus();
+
+    open_slot_list(&hk);
+    wait_until("dark theme", || hk.slot_list_theme().as_deref() == Some("dark"));
+    let list = hk.slot_list_hwnd();
+    let (l, t, r, b) = hk.slot_row_rect(2);
+    move_mouse((l + r) / 2, (t + b) / 2); // show the hover state too
+    screenshot(list, "slotlist-dark");
+
+    theme.switch(false);
+    wait_until("switched to light while open", || hk.slot_list_theme().as_deref() == Some("light"));
+    screenshot(list, "slotlist-light");
+    assert!(hk.slot_list_is_open(), "theme switch must not close the list");
+    press(VK_ESCAPE);
 }

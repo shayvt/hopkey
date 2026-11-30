@@ -32,6 +32,12 @@ pub fn desktop() -> Option<MutexGuard<'static, ()>> {
         eprintln!("skipping: set HOPKEY_E2E=1 to run desktop end-to-end tests");
         return None;
     }
+    // Same DPI mode as hopkey, so screen coordinates in its log match ours.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     Some(DESKTOP.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -359,5 +365,179 @@ pub fn focus(hwnd: HWND) {
         // Unassigned vk 0xE8 between Alt down/up so the Alt tap doesn't enter menu mode.
         let mask = VIRTUAL_KEY(0xE8);
         SendInput(&[key(mask, false), key(mask, true), key(VK_MENU, true)], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+// ---------- Slot list geometry, mouse, theme, screenshots ----------
+
+impl Hopkey {
+    /// The slot list window handle from the latest `slotlist_open` event.
+    pub fn slot_list_hwnd(&self) -> HWND {
+        let e = self.events().into_iter().filter(|e| e[0] == "slotlist_open").last().expect("slot list never opened");
+        h(e[1].parse().unwrap())
+    }
+
+    /// Screen rect (l, t, r, b) of slot `n`'s row, from the latest layout.
+    pub fn slot_row_rect(&self, n: u8) -> (i32, i32, i32, i32) {
+        let e = self
+            .events()
+            .into_iter()
+            .filter(|e| e[0] == "slotlist_row" && e[1] == n.to_string())
+            .last()
+            .unwrap_or_else(|| panic!("no layout for row {n}"));
+        let v: Vec<i32> = e[2..6].iter().map(|s| s.parse().unwrap()).collect();
+        (v[0], v[1], v[2], v[3])
+    }
+
+    /// The slot list's last reported theme ("dark" / "light").
+    pub fn slot_list_theme(&self) -> Option<String> {
+        self.events().into_iter().filter(|e| e[0] == "slotlist_theme").last().map(|e| e[1].clone())
+    }
+}
+
+/// Real mouse click at a screen point.
+pub fn click(x: i32, y: i32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    let m = |flags: MOUSE_EVENT_FLAGS| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    unsafe {
+        SetCursorPos(x, y).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        SendInput(&[m(MOUSEEVENTF_LEFTDOWN), m(MOUSEEVENTF_LEFTUP)], std::mem::size_of::<INPUT>() as i32);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+pub fn move_mouse(x: i32, y: i32) {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y).unwrap() };
+    std::thread::sleep(Duration::from_millis(80));
+}
+
+const PERSONALIZE: PCWSTR = windows::core::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+
+fn read_apps_light() -> Option<u32> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v = 0u32;
+    let mut size = 4u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PERSONALIZE,
+            windows::core::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    };
+    r.is_ok().then_some(v)
+}
+
+fn write_apps_light(v: u32) {
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+    unsafe {
+        let r = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PERSONALIZE,
+            windows::core::w!("AppsUseLightTheme"),
+            REG_DWORD.0,
+            Some(&v as *const u32 as *const _),
+            4,
+        );
+        assert!(r.is_ok(), "set AppsUseLightTheme: {r:?}");
+        let topic: Vec<u16> = "ImmersiveColorSet".encode_utf16().chain(Some(0)).collect();
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(topic.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            None,
+        );
+    }
+}
+
+/// Switches the Windows app theme for the duration of a test, restoring it on drop.
+pub struct AppTheme {
+    original: Option<u32>,
+}
+
+impl AppTheme {
+    pub fn set(dark: bool) -> Self {
+        let original = read_apps_light();
+        write_apps_light(if dark { 0 } else { 1 });
+        AppTheme { original }
+    }
+    pub fn switch(&self, dark: bool) {
+        write_apps_light(if dark { 0 } else { 1 });
+    }
+}
+
+impl Drop for AppTheme {
+    fn drop(&mut self) {
+        write_apps_light(self.original.unwrap_or(1));
+    }
+}
+
+/// Save a screenshot of a window to `$HOPKEY_SCREENSHOT_DIR/<name>.bmp` (no-op if unset).
+/// Captures from the screen, so DWM corners/borders are included.
+pub fn screenshot(hwnd: HWND, name: &str) {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let Ok(dir) = std::env::var("HOPKEY_SCREENSHOT_DIR") else { return };
+    std::thread::sleep(Duration::from_millis(300)); // let DWM finish compositing
+    unsafe {
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        GetWindowRect(hwnd, &mut rc).unwrap();
+        let pad = 16; // include the drop shadow
+        let (x, y) = (rc.left - pad, rc.top - pad);
+        let (w, h) = (rc.right - rc.left + 2 * pad, rc.bottom - rc.top + 2 * pad);
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp);
+        BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY).unwrap();
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        GetDIBits(mem, bmp, 0, h as u32, Some(pixels.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+
+        // Minimal BMP writer (top-down 32-bit).
+        let mut file = Vec::with_capacity(54 + pixels.len());
+        let size = 54 + pixels.len() as u32;
+        file.extend_from_slice(b"BM");
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(&[0; 4]);
+        file.extend_from_slice(&54u32.to_le_bytes());
+        file.extend_from_slice(&40u32.to_le_bytes());
+        file.extend_from_slice(&w.to_le_bytes());
+        file.extend_from_slice(&(-h).to_le_bytes());
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&32u16.to_le_bytes());
+        file.extend_from_slice(&[0; 24]);
+        file.extend_from_slice(&pixels);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(Path::new(&dir).join(format!("{name}.bmp")), file).unwrap();
     }
 }

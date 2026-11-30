@@ -304,6 +304,16 @@ impl App {
         }
     }
 
+    /// Display name for a slot: the title key, or the app name for process-only apps.
+    fn label(&self, s: &SavedSlot) -> String {
+        let key = s.title_match.clone().unwrap_or_else(|| matcher::title_key(&s.title));
+        if key.is_empty() || self.settings.is_process_only(&s.exe) {
+            s.exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()
+        } else {
+            key
+        }
+    }
+
     /// Rows for the slot list window, one per slot 1..9.
     pub fn rows(&mut self) -> Vec<Row> {
         (1..=9u8)
@@ -316,9 +326,11 @@ impl App {
                     SlotState::Closed
                 };
                 let s = self.slots.get(&n);
+                let label = s.map(|s| self.label(s)).unwrap_or_default();
                 Row {
                     n,
                     state,
+                    label,
                     exe: s.map(|s| s.exe.clone()).unwrap_or_default(),
                     title: s.map(|s| s.title.clone()).unwrap_or_default(),
                 }
@@ -349,6 +361,8 @@ impl SlotState {
 pub struct Row {
     pub n: u8,
     pub state: SlotState,
+    /// Short name to show for the slot: its title key, or the app name.
+    pub label: String,
     pub exe: String,
     pub title: String,
 }

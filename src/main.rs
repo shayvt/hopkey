@@ -49,6 +49,10 @@ fn main() {
 
 fn run() -> windows::core::Result<()> {
     unsafe {
+        // Crisp text and correct sizes on high-DPI and mixed-DPI setups.
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
         // One instance per config folder, so an isolated test instance can run beside yours.
         let dir = config::dir().to_string_lossy().to_lowercase().replace(['\\', '/', ':'], "_");
         let name = win::wide(&format!("Local\\hopkey-{dir}"));
