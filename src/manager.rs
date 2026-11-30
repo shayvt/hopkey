@@ -430,14 +430,20 @@ struct Fonts {
     primary: HFONT,
     secondary: HFONT,
     badge: HFONT,
+    /// Grayscale-smoothed: ClearType fringes badly on colored tiles.
+    tile: HFONT,
     footer_key: HFONT,
 }
 
 fn font(px: i32, weight: i32, dpi: u32) -> HFONT {
+    font_q(px, weight, dpi, CLEARTYPE_QUALITY)
+}
+
+fn font_q(px: i32, weight: i32, dpi: u32, quality: FONT_QUALITY) -> HFONT {
     let mut lf = LOGFONTW {
         lfHeight: -scale(px, dpi),
         lfWeight: weight,
-        lfQuality: CLEARTYPE_QUALITY,
+        lfQuality: quality,
         ..Default::default()
     };
     let face: Vec<u16> = "Segoe UI".encode_utf16().collect();
@@ -452,12 +458,13 @@ impl Fonts {
             primary: font(14, 400, dpi),
             secondary: font(12, 400, dpi),
             badge: font(13, 600, dpi),
+            tile: font_q(12, 600, dpi, ANTIALIASED_QUALITY),
             footer_key: font(12, 600, dpi),
         }
     }
     fn delete(self) {
         unsafe {
-            for f in [self.title, self.primary, self.secondary, self.badge, self.footer_key] {
+            for f in [self.title, self.primary, self.secondary, self.badge, self.tile, self.footer_key] {
                 let _ = DeleteObject(f);
             }
         }
@@ -538,6 +545,64 @@ impl Painter {
             let of = SelectObject(self.hdc, font);
             SetTextColor(self.hdc, rgb(color));
             DrawTextW(self.hdc, &mut buf, &mut rc, flags | DT_NOPREFIX | DT_SINGLELINE);
+            SelectObject(self.hdc, of);
+        }
+    }
+    /// Center short text (digits, capitals) on its visible ink, not its line box:
+    /// vertically on the cap height, horizontally on the glyphs' black-box extents.
+    fn glyphs_centered(&self, s: &str, rc: RECT, color: u32, font: HFONT) {
+        let mut buf: Vec<u16> = s.encode_utf16().collect();
+        if buf.is_empty() {
+            return;
+        }
+        unsafe {
+            let of = SelectObject(self.hdc, font);
+            let mut tm = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(self.hdc, &mut tm);
+            // Ink spans from the first glyph's A-space to the last glyph's B-box end.
+            let mut ink_left = 0;
+            let mut ink_right = 0;
+            let mut pen = 0;
+            for (i, ch) in buf.iter().enumerate() {
+                let mut abc = [ABC::default()];
+                if GetCharABCWidthsW(self.hdc, *ch as u32, *ch as u32, abc.as_mut_ptr()).as_bool() {
+                    let a = abc[0];
+                    if i == 0 {
+                        ink_left = pen + a.abcA;
+                    }
+                    ink_right = pen + a.abcA + a.abcB as i32;
+                    pen += a.abcA + a.abcB as i32 + a.abcC;
+                }
+            }
+            // Exact vertical ink from glyph metrics: top/bottom relative to the cell top.
+            let identity = MAT2 {
+                eM11: FIXED { fract: 0, value: 1 },
+                eM12: FIXED::default(),
+                eM21: FIXED::default(),
+                eM22: FIXED { fract: 0, value: 1 },
+            };
+            let (mut ink_top, mut ink_bottom) = (i32::MAX, i32::MIN);
+            for ch in &buf {
+                let mut gm = GLYPHMETRICS::default();
+                let r = GetGlyphOutlineW(self.hdc, *ch as u32, GGO_METRICS, &mut gm, 0, None, &identity);
+                if r != u32::MAX {
+                    let top = tm.tmAscent - gm.gmptGlyphOrigin.y;
+                    ink_top = ink_top.min(top);
+                    ink_bottom = ink_bottom.max(top + gm.gmBlackBoxY as i32);
+                }
+            }
+            if ink_top == i32::MAX {
+                // Fallback: approximate cap height.
+                ink_top = tm.tmInternalLeading;
+                ink_bottom = tm.tmAscent;
+            }
+            let ink_w = ink_right - ink_left;
+            let ink_h = ink_bottom - ink_top;
+            let x = rc.left + (rc.right - rc.left - ink_w + 1) / 2 - ink_left;
+            let y = rc.top + (rc.bottom - rc.top - ink_h + 1) / 2 - ink_top;
+            SetTextColor(self.hdc, rgb(color));
+            let _ = TextOutW(self.hdc, x, y, &buf);
+            buf.clear();
             SelectObject(self.hdc, of);
         }
     }
@@ -623,13 +688,13 @@ fn draw(p: &Painter, f: &Fonts, s: &State, w_px: i32, h_px: i32) {
         let n = r.n.to_string();
         if r.state == SlotState::Empty {
             p.round(badge, 6, None, Some((t.muted, true)));
-            p.text(&n, badge, t.muted, f.badge, DT_CENTER | DT_VCENTER);
+            p.glyphs_centered(&n, badge, t.muted, f.badge);
             let hint = format!("Empty \u{b7} {}+{} to bind", s.bind_label, r.n);
             p.text(&hint, p.rect(l + 52, top, rr - 12, bottom), t.muted, f.secondary, DT_LEFT | DT_VCENTER);
             continue;
         }
         p.round(badge, 6, None, Some((t.muted, false)));
-        p.text(&n, badge, t.text, f.badge, DT_CENTER | DT_VCENTER);
+        p.glyphs_centered(&n, badge, t.text, f.badge);
 
         // App icon, or a colored letter tile when the window has none / is closed.
         let icon_rc = p.rect(l + 50, mid - 10, l + 70, mid + 10);
@@ -652,7 +717,7 @@ fn draw(p: &Painter, f: &Fonts, s: &State, w_px: i32, h_px: i32) {
             let color = if closed { t.muted } else { tile_color(&r.exe) };
             p.round(icon_rc, 5, Some(color), None);
             let letter: String = r.label.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            p.text(&letter, icon_rc, 0xffffff, f.badge, DT_CENTER | DT_VCENTER);
+            p.glyphs_centered(&letter, icon_rc, 0xffffff, f.tile);
         }
 
         // Two lines of text.
