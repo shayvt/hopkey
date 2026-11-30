@@ -17,7 +17,8 @@ use windows::Win32::Graphics::GdiPlus::{
     DashStyleDash, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
     GdipDrawEllipse, GdipDrawPath, GdipFillEllipse, GdipFillPath, GdipSetPenDashStyle, GdipSetPixelOffsetMode,
-    GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, PixelOffsetModeHalf,
+    GdipSetSmoothingMode, GdiplusStartup, GdipAddPathString, GdipCreateFontFamilyFromName, GdipCreateMatrix2,
+    GdipDeleteFontFamily, GdipDeleteMatrix, GdipGetPathWorldBounds, GdipTransformPath, RectF, Status, GdiplusStartupInput, GpBrush, GpGraphics, PixelOffsetModeHalf,
     SmoothingModeAntiAlias, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -429,21 +430,14 @@ struct Fonts {
     title: HFONT,
     primary: HFONT,
     secondary: HFONT,
-    badge: HFONT,
-    /// Grayscale-smoothed: ClearType fringes badly on colored tiles.
-    tile: HFONT,
     footer_key: HFONT,
 }
 
 fn font(px: i32, weight: i32, dpi: u32) -> HFONT {
-    font_q(px, weight, dpi, CLEARTYPE_QUALITY)
-}
-
-fn font_q(px: i32, weight: i32, dpi: u32, quality: FONT_QUALITY) -> HFONT {
     let mut lf = LOGFONTW {
         lfHeight: -scale(px, dpi),
         lfWeight: weight,
-        lfQuality: quality,
+        lfQuality: CLEARTYPE_QUALITY,
         ..Default::default()
     };
     let face: Vec<u16> = "Segoe UI".encode_utf16().collect();
@@ -457,14 +451,12 @@ impl Fonts {
             title: font(15, 600, dpi),
             primary: font(14, 400, dpi),
             secondary: font(12, 400, dpi),
-            badge: font(13, 600, dpi),
-            tile: font_q(12, 600, dpi, ANTIALIASED_QUALITY),
             footer_key: font(12, 600, dpi),
         }
     }
     fn delete(self) {
         unsafe {
-            for f in [self.title, self.primary, self.secondary, self.badge, self.tile, self.footer_key] {
+            for f in [self.title, self.primary, self.secondary, self.footer_key] {
                 let _ = DeleteObject(f);
             }
         }
@@ -548,62 +540,47 @@ impl Painter {
             SelectObject(self.hdc, of);
         }
     }
-    /// Center short text (digits, capitals) on its visible ink, not its line box:
-    /// vertically on the cap height, horizontally on the glyphs' black-box extents.
-    fn glyphs_centered(&self, s: &str, rc: RECT, color: u32, font: HFONT) {
-        let mut buf: Vec<u16> = s.encode_utf16().collect();
-        if buf.is_empty() {
+    /// Center short text (a digit or a capital) on its exact ink bounds. The text is
+    /// drawn as an anti-aliased GDI+ path, so centering is sub-pixel accurate.
+    fn glyphs_centered(&self, s: &str, rc: RECT, color: u32, px: i32) {
+        let text: Vec<u16> = s.encode_utf16().collect();
+        if text.is_empty() {
             return;
         }
         unsafe {
-            let of = SelectObject(self.hdc, font);
-            let mut tm = TEXTMETRICW::default();
-            let _ = GetTextMetricsW(self.hdc, &mut tm);
-            // Ink spans from the first glyph's A-space to the last glyph's B-box end.
-            let mut ink_left = 0;
-            let mut ink_right = 0;
-            let mut pen = 0;
-            for (i, ch) in buf.iter().enumerate() {
-                let mut abc = [ABC::default()];
-                if GetCharABCWidthsW(self.hdc, *ch as u32, *ch as u32, abc.as_mut_ptr()).as_bool() {
-                    let a = abc[0];
-                    if i == 0 {
-                        ink_left = pen + a.abcA;
-                    }
-                    ink_right = pen + a.abcA + a.abcB as i32;
-                    pen += a.abcA + a.abcB as i32 + a.abcC;
-                }
+            let mut family = std::ptr::null_mut();
+            let mut style = 0i32; // regular
+            if GdipCreateFontFamilyFromName(w!("Segoe UI Semibold"), std::ptr::null_mut(), &mut family) != Status(0) {
+                GdipCreateFontFamilyFromName(w!("Segoe UI"), std::ptr::null_mut(), &mut family);
+                style = 1; // bold
             }
-            // Exact vertical ink from glyph metrics: top/bottom relative to the cell top.
-            let identity = MAT2 {
-                eM11: FIXED { fract: 0, value: 1 },
-                eM12: FIXED::default(),
-                eM21: FIXED::default(),
-                eM22: FIXED { fract: 0, value: 1 },
-            };
-            let (mut ink_top, mut ink_bottom) = (i32::MAX, i32::MIN);
-            for ch in &buf {
-                let mut gm = GLYPHMETRICS::default();
-                let r = GetGlyphOutlineW(self.hdc, *ch as u32, GGO_METRICS, &mut gm, 0, None, &identity);
-                if r != u32::MAX {
-                    let top = tm.tmAscent - gm.gmptGlyphOrigin.y;
-                    ink_top = ink_top.min(top);
-                    ink_bottom = ink_bottom.max(top + gm.gmBlackBoxY as i32);
-                }
-            }
-            if ink_top == i32::MAX {
-                // Fallback: approximate cap height.
-                ink_top = tm.tmInternalLeading;
-                ink_bottom = tm.tmAscent;
-            }
-            let ink_w = ink_right - ink_left;
-            let ink_h = ink_bottom - ink_top;
-            let x = rc.left + (rc.right - rc.left - ink_w + 1) / 2 - ink_left;
-            let y = rc.top + (rc.bottom - rc.top - ink_h + 1) / 2 - ink_top;
-            SetTextColor(self.hdc, rgb(color));
-            let _ = TextOutW(self.hdc, x, y, &buf);
-            buf.clear();
-            SelectObject(self.hdc, of);
+            let mut path = std::ptr::null_mut();
+            GdipCreatePath(FillModeAlternate, &mut path);
+            let layout = RectF { X: 0.0, Y: 0.0, Width: 0.0, Height: 0.0 };
+            GdipAddPathString(
+                path,
+                PCWSTR(text.as_ptr()),
+                text.len() as i32,
+                family,
+                style,
+                self.s(px) as f32,
+                &layout,
+                std::ptr::null_mut(),
+            );
+            let mut b = RectF::default();
+            GdipGetPathWorldBounds(path, &mut b, std::ptr::null_mut(), std::ptr::null_mut());
+            let cx = (rc.left + rc.right) as f32 / 2.0;
+            let cy = (rc.top + rc.bottom) as f32 / 2.0;
+            let mut m = std::ptr::null_mut();
+            GdipCreateMatrix2(1.0, 0.0, 0.0, 1.0, cx - (b.X + b.Width / 2.0), cy - (b.Y + b.Height / 2.0), &mut m);
+            GdipTransformPath(path, m);
+            let mut brush = std::ptr::null_mut();
+            GdipCreateSolidFill(argb(color), &mut brush);
+            GdipFillPath(self.g, brush as *mut GpBrush, path);
+            GdipDeleteBrush(brush as *mut GpBrush);
+            GdipDeleteMatrix(m);
+            GdipDeletePath(path);
+            GdipDeleteFontFamily(family);
         }
     }
     fn text_width(&self, s: &str, font: HFONT) -> i32 {
@@ -688,13 +665,13 @@ fn draw(p: &Painter, f: &Fonts, s: &State, w_px: i32, h_px: i32) {
         let n = r.n.to_string();
         if r.state == SlotState::Empty {
             p.round(badge, 6, None, Some((t.muted, true)));
-            p.glyphs_centered(&n, badge, t.muted, f.badge);
+            p.glyphs_centered(&n, badge, t.muted, 13);
             let hint = format!("Empty \u{b7} {}+{} to bind", s.bind_label, r.n);
             p.text(&hint, p.rect(l + 52, top, rr - 12, bottom), t.muted, f.secondary, DT_LEFT | DT_VCENTER);
             continue;
         }
         p.round(badge, 6, None, Some((t.muted, false)));
-        p.glyphs_centered(&n, badge, t.text, f.badge);
+        p.glyphs_centered(&n, badge, t.text, 13);
 
         // App icon, or a colored letter tile when the window has none / is closed.
         let icon_rc = p.rect(l + 50, mid - 10, l + 70, mid + 10);
@@ -717,7 +694,7 @@ fn draw(p: &Painter, f: &Fonts, s: &State, w_px: i32, h_px: i32) {
             let color = if closed { t.muted } else { tile_color(&r.exe) };
             p.round(icon_rc, 5, Some(color), None);
             let letter: String = r.label.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            p.glyphs_centered(&letter, icon_rc, 0xffffff, f.tile);
+            p.glyphs_centered(&letter, icon_rc, 0xffffff, 12);
         }
 
         // Two lines of text.
