@@ -66,7 +66,8 @@ pub fn info(hwnd: HWND) -> Option<WinInfo> {
 }
 
 pub fn is_alive(hwnd: HWND, expected_pid: u32) -> bool {
-    unsafe { IsWindow(hwnd).as_bool() } && pid(hwnd) == expected_pid
+    let exists = unsafe { IsWindow(hwnd).as_bool() };
+    exists && pid(hwnd) == expected_pid
 }
 
 pub fn root(hwnd: HWND) -> HWND {
