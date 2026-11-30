@@ -144,13 +144,37 @@ impl Hopkey {
 
     /// Start hopkey with a pre-written `slots.json` (raw JSON of the `slots` map).
     pub fn start_with_slots(slots_json: &str) -> Self {
+        Self::start_with(None, Some(slots_json))
+    }
+
+    /// Start hopkey with a pre-written `config.json` and/or `slots` map.
+    pub fn start_with(config_json: Option<&str>, slots_json: Option<&str>) -> Self {
+        Self::start_in(Self::prepare(config_json, slots_json))
+    }
+
+    /// Start hopkey expecting some hotkeys to fail registration (does not assert on them).
+    pub fn start_allowing_hotkey_failures() -> Self {
+        Self::launch(temp_dir(), false)
+    }
+
+    fn prepare(config_json: Option<&str>, slots_json: Option<&str>) -> PathBuf {
         let dir = temp_dir();
-        std::fs::create_dir_all(dir.join("hopkey")).unwrap();
-        std::fs::write(dir.join("hopkey").join("slots.json"), format!("{{\"slots\":{slots_json}}}")).unwrap();
-        Self::start_in(dir)
+        let cfg = dir.join("hopkey");
+        std::fs::create_dir_all(&cfg).unwrap();
+        if let Some(c) = config_json {
+            std::fs::write(cfg.join("config.json"), c).unwrap();
+        }
+        if let Some(s) = slots_json {
+            std::fs::write(cfg.join("slots.json"), format!("{{\"slots\":{s}}}")).unwrap();
+        }
+        dir
     }
 
     fn start_in(dir: PathBuf) -> Self {
+        Self::launch(dir, true)
+    }
+
+    fn launch(dir: PathBuf, strict_hotkeys: bool) -> Self {
         let log = dir.join("events.log");
         let child = Command::new(env!("CARGO_BIN_EXE_hopkey"))
             .env("APPDATA", &dir)
@@ -161,8 +185,42 @@ impl Hopkey {
         wait_until("hopkey ready", || hk.events().iter().any(|e| e[0] == "ready"));
         let ready = hk.events().into_iter().find(|e| e[0] == "ready").unwrap();
         hk.main = h(ready[1].parse().unwrap());
-        assert_eq!(ready.get(2).map(String::as_str).unwrap_or(""), "", "hotkeys failed to register");
+        if strict_hotkeys {
+            assert_eq!(ready.get(2).map(String::as_str).unwrap_or(""), "", "hotkeys failed to register");
+        }
         hk
+    }
+
+    /// The `ready` event's list of hotkeys that failed to register.
+    pub fn failed_hotkeys(&self) -> String {
+        self.events().into_iter().find(|e| e[0] == "ready").and_then(|e| e.get(2).cloned()).unwrap_or_default()
+    }
+
+    pub fn toast_count(&self, title: &str) -> usize {
+        self.toasts().iter().filter(|(t, _)| t == title).count()
+    }
+
+    /// Assert a toast does NOT appear within `ms` milliseconds.
+    pub fn assert_no_toast(&self, title: &str, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+        assert_eq!(self.toast_count(title), 0, "unexpected toast '{title}': {:?}", self.toasts());
+    }
+
+    pub fn slot_list_is_open(&self) -> bool {
+        let ev = self.events();
+        let opened = ev.iter().filter(|e| e[0] == "slotlist_open").count();
+        let closed = ev.iter().filter(|e| e[0] == "slotlist_closed").count();
+        opened > closed
+    }
+
+    /// Latest slot list rows as `n|state|exe|title`, slots 1..9.
+    pub fn slot_list_rows(&self) -> Vec<String> {
+        self.events().into_iter().filter(|e| e[0] == "slotlist").last().map(|e| e[1..].to_vec()).unwrap_or_default()
+    }
+
+    /// Wait until slot `n`'s stored title equals `title` (titles are saved on a 2 s timer).
+    pub fn wait_saved_title(&self, n: u8, title: &str) {
+        wait_until(&format!("slot {n} saved title '{title}'"), || self.slots()[n.to_string()]["title"] == title);
     }
 
     /// Restart hopkey on the same config folder (simulates quitting and relaunching).
@@ -276,6 +334,16 @@ pub fn chord(mods: &[VIRTUAL_KEY], ch: u8) {
     inputs.extend(mods.iter().rev().map(|m| key(*m, true)));
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     std::thread::sleep(Duration::from_millis(100));
+}
+
+/// Press and release one key with no modifiers.
+pub fn press(vk: VIRTUAL_KEY) {
+    unsafe { SendInput(&[key(vk, false), key(vk, true)], std::mem::size_of::<INPUT>() as i32) };
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+pub fn foreground() -> HWND {
+    unsafe { GetForegroundWindow() }
 }
 
 pub const ALT: &[VIRTUAL_KEY] = &[VK_MENU];

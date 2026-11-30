@@ -90,6 +90,7 @@ fn open() {
             return;
         };
         WND.with(|c| c.set(win::raw(hwnd)));
+        crate::testlog::log("slotlist_open", &[]);
         let list = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             w!("LISTBOX"),
@@ -150,8 +151,12 @@ pub fn refresh() {
     unsafe {
         let sel = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
         SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-        for row in rows {
-            let text = win::wide(&row);
+        let logged: Vec<String> = rows.iter().map(|r| r.log_form()).collect();
+        crate::testlog::log("slotlist", &logged.iter().map(String::as_str).collect::<Vec<_>>());
+        for r in rows {
+            let exe = if r.exe.is_empty() { "\u{2014}".to_string() } else { r.exe.clone() };
+            let state = if r.state == app::SlotState::Empty { "" } else { r.state.as_str() };
+            let text = win::wide(&format!("{}\t{exe}\t{state}\t{}", r.n, win::truncate(&r.title, 70)));
             SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(text.as_ptr() as isize));
         }
         SendMessageW(list, LB_SETCURSEL, WPARAM(sel.max(0) as usize), LPARAM(0));
@@ -223,6 +228,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             WND.with(|c| c.set(0));
+            crate::testlog::log("slotlist_closed", &[]);
             LIST.with(|c| c.set(0));
             LRESULT(0)
         }
