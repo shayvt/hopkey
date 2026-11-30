@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: rustup show active-toolchain
+
+      - name: Unit tests
+        run: cargo test --bins
+
+      - name: End-to-end tests (desktop)
+        env:
+          HOPKEY_E2E: "1"
+        run: cargo test --test e2e -- --test-threads=1 --nocapture

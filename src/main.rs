@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod manager;
 mod matcher;
+mod testlog;
 mod tray;
 mod win;
 
@@ -48,7 +49,10 @@ fn main() {
 
 fn run() -> windows::core::Result<()> {
     unsafe {
-        let _mutex = CreateMutexW(None, true, w!("Local\\hopkey-single-instance"))?;
+        // One instance per config folder, so an isolated test instance can run beside yours.
+        let dir = config::dir().to_string_lossy().to_lowercase().replace(['\\', '/', ':'], "_");
+        let name = win::wide(&format!("Local\\hopkey-{dir}"));
+        let _mutex = CreateMutexW(None, true, windows::core::PCWSTR(name.as_ptr()))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             win::error_box("hopkey is already running (see the tray).");
             return Ok(());
@@ -109,6 +113,7 @@ fn run() -> windows::core::Result<()> {
             }
             a.scan();
         });
+        testlog::log("ready", &[&win::raw(hwnd).to_string(), &failed.join(",")]);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -152,9 +157,13 @@ fn register_hotkeys(hwnd: HWND, jump: u32) -> Vec<String> {
 pub fn run_fx(fx: Vec<Fx>, mask_key: bool) {
     for f in fx {
         match f {
-            Fx::Toast(t, b) => tray::toast(main_hwnd(), &t, &b),
+            Fx::Toast(t, b) => {
+                testlog::log("toast", &[&t, &b]);
+                tray::toast(main_hwnd(), &t, &b);
+            }
             Fx::Focus(h) => {
-                win::focus(win::h(h), mask_key);
+                let ok = win::focus(win::h(h), mask_key);
+                testlog::log("focus", &[&h.to_string(), if ok { "ok" } else { "failed" }]);
             }
             Fx::ToggleManager => manager::toggle(),
             Fx::CloseManager => manager::close(),
