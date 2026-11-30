@@ -13,6 +13,13 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetColorizationColor, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::GdiPlus::{
+    DashStyleDash, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
+    GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+    GdipDrawEllipse, GdipDrawPath, GdipFillEllipse, GdipFillPath, GdipSetPenDashStyle, GdipSetPixelOffsetMode,
+    GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, PixelOffsetModeHalf,
+    SmoothingModeAntiAlias, UnitPixel,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -50,6 +57,11 @@ struct Theme {
     border: u32,
     green: u32,
     accent: u32,
+}
+
+/// 0xRRGGBB → opaque GDI+ ARGB.
+fn argb(c: u32) -> u32 {
+    0xff00_0000 | (c & 0xff_ffff)
 }
 
 /// 0xRRGGBB → GDI COLORREF (0x00BBGGRR).
@@ -154,6 +166,10 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 
 pub fn register() {
     unsafe {
+        // GDI+ for anti-aliased shapes; stays initialized for the process lifetime.
+        let mut token = 0usize;
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        GdiplusStartup(&mut token, &input, std::ptr::null_mut());
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
             style: WNDCLASS_STYLES(CS_DROPSHADOW),
@@ -451,6 +467,7 @@ impl Fonts {
 struct Painter {
     hdc: HDC,
     dpi: u32,
+    g: *mut GpGraphics,
 }
 
 impl Painter {
@@ -460,55 +477,59 @@ impl Painter {
     fn rect(&self, l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: self.s(l), top: self.s(t), right: self.s(r), bottom: self.s(b) }
     }
-    /// Filled rounded rectangle (DIP coords). `outline` draws a 1px border instead of a fill.
-    fn round(&self, rc: RECT, radius: i32, fill: Option<u32>, outline: Option<(u32, PEN_STYLE)>) {
+    /// Anti-aliased rounded rectangle (GDI+). `outline` = (color, dashed) draws a 1px border instead of a fill.
+    fn round(&self, rc: RECT, radius: i32, fill: Option<u32>, outline: Option<(u32, bool)>) {
         unsafe {
-            let brush = match fill {
-                Some(c) => CreateSolidBrush(rgb(c)),
-                None => HBRUSH(GetStockObject(NULL_BRUSH).0),
-            };
-            let pen = match outline {
-                Some((c, style)) => CreatePen(style, self.s(1).max(1), rgb(c)),
-                None => HPEN(GetStockObject(NULL_PEN).0),
-            };
-            let ob = SelectObject(self.hdc, brush);
-            let op = SelectObject(self.hdc, pen);
-            let r = self.s(radius);
-            let _ = RoundRect(self.hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
-            SelectObject(self.hdc, ob);
-            SelectObject(self.hdc, op);
-            if fill.is_some() {
-                let _ = DeleteObject(brush);
+            let inset = if outline.is_some() { 0.5 } else { 0.0 };
+            let (x, y) = (rc.left as f32 + inset, rc.top as f32 + inset);
+            let (w, h) = ((rc.right - rc.left) as f32 - 2.0 * inset, (rc.bottom - rc.top) as f32 - 2.0 * inset);
+            let d = (self.s(radius) as f32 * 2.0).min(w).min(h);
+            let mut path = std::ptr::null_mut();
+            GdipCreatePath(FillModeAlternate, &mut path);
+            GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(path);
+            if let Some(c) = fill {
+                let mut brush = std::ptr::null_mut();
+                GdipCreateSolidFill(argb(c), &mut brush);
+                GdipFillPath(self.g, brush as *mut GpBrush, path);
+                GdipDeleteBrush(brush as *mut GpBrush);
             }
-            if outline.is_some() {
-                let _ = DeleteObject(pen);
+            if let Some((c, dashed)) = outline {
+                let mut pen = std::ptr::null_mut();
+                GdipCreatePen1(argb(c), self.s(1).max(1) as f32, UnitPixel, &mut pen);
+                if dashed {
+                    GdipSetPenDashStyle(pen, DashStyleDash);
+                }
+                GdipDrawPath(self.g, pen, path);
+                GdipDeletePen(pen);
             }
+            GdipDeletePath(path);
         }
     }
+    /// Anti-aliased circle: filled, or a ring with the given color.
     fn ellipse(&self, rc: RECT, fill: Option<u32>, outline: Option<u32>) {
         unsafe {
-            let brush = match fill {
-                Some(c) => CreateSolidBrush(rgb(c)),
-                None => HBRUSH(GetStockObject(NULL_BRUSH).0),
-            };
-            let pen = match outline {
-                Some(c) => CreatePen(PS_SOLID, self.s(1).max(1) + 1, rgb(c)),
-                None => HPEN(GetStockObject(NULL_PEN).0),
-            };
-            let ob = SelectObject(self.hdc, brush);
-            let op = SelectObject(self.hdc, pen);
-            let _ = Ellipse(self.hdc, rc.left, rc.top, rc.right, rc.bottom);
-            SelectObject(self.hdc, ob);
-            SelectObject(self.hdc, op);
-            if fill.is_some() {
-                let _ = DeleteObject(brush);
+            let (x, y) = (rc.left as f32, rc.top as f32);
+            let (w, h) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+            if let Some(c) = fill {
+                let mut brush = std::ptr::null_mut();
+                GdipCreateSolidFill(argb(c), &mut brush);
+                GdipFillEllipse(self.g, brush as *mut GpBrush, x, y, w, h);
+                GdipDeleteBrush(brush as *mut GpBrush);
             }
-            if outline.is_some() {
-                let _ = DeleteObject(pen);
+            if let Some(c) = outline {
+                let width = (self.s(3) as f32 / 2.0).max(1.5);
+                let mut pen = std::ptr::null_mut();
+                GdipCreatePen1(argb(c), width, UnitPixel, &mut pen);
+                let i = width / 2.0;
+                GdipDrawEllipse(self.g, pen, x + i, y + i, w - 2.0 * i, h - 2.0 * i);
+                GdipDeletePen(pen);
             }
         }
-    }
-    fn text(&self, s: &str, mut rc: RECT, color: u32, font: HFONT, flags: DRAW_TEXT_FORMAT) {
+    }    fn text(&self, s: &str, mut rc: RECT, color: u32, font: HFONT, flags: DRAW_TEXT_FORMAT) {
         let mut buf: Vec<u16> = s.encode_utf16().collect();
         if buf.is_empty() {
             return;
@@ -552,11 +573,16 @@ fn paint(hwnd: HWND) {
         let old_bmp = SelectObject(hdc, bmp);
         SetBkMode(hdc, TRANSPARENT);
         let dpi = GetDpiForWindow(hwnd);
-        let p = Painter { hdc, dpi };
+        let mut g = std::ptr::null_mut();
+        GdipCreateFromHDC(hdc, &mut g);
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        let p = Painter { hdc, dpi, g };
         let fonts = Fonts::new(dpi);
 
         with_state(|s| draw(&p, &fonts, s, w, h));
 
+        GdipDeleteGraphics(g);
         let _ = BitBlt(screen, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
         SelectObject(hdc, old_bmp);
         let _ = DeleteObject(bmp);
@@ -596,13 +622,13 @@ fn draw(p: &Painter, f: &Fonts, s: &State, w_px: i32, h_px: i32) {
         let badge = p.rect(l + 12, mid - 13, l + 38, mid + 13);
         let n = r.n.to_string();
         if r.state == SlotState::Empty {
-            p.round(badge, 6, None, Some((t.muted, PS_DOT)));
+            p.round(badge, 6, None, Some((t.muted, true)));
             p.text(&n, badge, t.muted, f.badge, DT_CENTER | DT_VCENTER);
             let hint = format!("Empty \u{b7} {}+{} to bind", s.bind_label, r.n);
             p.text(&hint, p.rect(l + 52, top, rr - 12, bottom), t.muted, f.secondary, DT_LEFT | DT_VCENTER);
             continue;
         }
-        p.round(badge, 6, None, Some((t.muted, PS_SOLID)));
+        p.round(badge, 6, None, Some((t.muted, false)));
         p.text(&n, badge, t.text, f.badge, DT_CENTER | DT_VCENTER);
 
         // App icon, or a colored letter tile when the window has none / is closed.
