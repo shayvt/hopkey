@@ -97,8 +97,8 @@ impl Theme {
                 text: 0xffffff,
                 secondary: 0xc8c8c8,
                 muted: 0x9d9d9d,
-                hover: 0x383838,
-                selected: 0x3d3d3d,
+                hover: 0x343434,
+                selected: 0x404040,
                 border: 0x454545,
                 green: 0x6ccb5f,
                 accent,
@@ -110,8 +110,8 @@ impl Theme {
                 text: 0x1a1a1a,
                 secondary: 0x5c5c5c,
                 muted: 0x8a8a8a,
-                hover: 0xededed,
-                selected: 0xe6e6e6,
+                hover: 0xf0f0f0,
+                selected: 0xe3e3e3,
                 border: 0xdcdcdc,
                 green: 0x0f7b0f,
                 accent,
@@ -641,7 +641,7 @@ fn draw(p: &Painter, f: &Fonts, s: &State, w_px: i32, h_px: i32) {
         p.text(&secondary, p.rect(text_l, mid + 2, text_r, bottom - 6), t.muted, f.secondary, DT_LEFT | DT_TOP | DT_END_ELLIPSIS);
 
         // State dot.
-        let dot = p.rect(rr - 22, mid - 4, rr - 14, mid + 4);
+        let dot = p.rect(rr - 24, mid - 5, rr - 14, mid + 5);
         if closed {
             p.ellipse(dot, None, Some(t.muted));
         } else {
