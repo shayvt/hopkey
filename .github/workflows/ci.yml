@@ -24,4 +24,6 @@ jobs:
       - name: End-to-end tests (desktop)
         env:
           HOPKEY_E2E: "1"
-        run: cargo test --test e2e -- --test-threads=1 --nocapture
+        run: |
+          cargo build --example fakeapp
+          cargo test --test e2e -- --test-threads=1 --nocapture

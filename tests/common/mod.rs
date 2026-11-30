@@ -1,7 +1,7 @@
 //! Harness for end-to-end tests: runs the real hopkey.exe against fake app windows
 //! on the live desktop. These tests steal focus and grab Alt+1..9, so they only run
 //! when `HOPKEY_E2E=1` (set in CI). Locally: quit your own hopkey, then
-//! `$env:HOPKEY_E2E=1; cargo test --test e2e -- --test-threads=1`.
+//! `cargo build --example fakeapp; $env:HOPKEY_E2E=1; cargo test --test e2e -- --test-threads=1`.
 
 #![allow(dead_code)]
 
@@ -64,7 +64,7 @@ pub fn fakeapp_exe() -> PathBuf {
         }
         dir = d.parent();
     }
-    panic!("examples/fakeapp.exe not found near {}", env!("CARGO_BIN_EXE_hopkey"));
+    panic!("examples/fakeapp.exe not found near {} (run `cargo build --example fakeapp`)", env!("CARGO_BIN_EXE_hopkey"));
 }
 
 fn temp_dir() -> PathBuf {
