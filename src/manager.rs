@@ -694,7 +694,7 @@ fn draw(p: &Painter, f: &Fonts, s: &State, w_px: i32, h_px: i32) {
             let color = if closed { t.muted } else { tile_color(&r.exe) };
             p.round(icon_rc, 5, Some(color), None);
             let letter: String = r.label.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            p.glyphs_centered(&letter, icon_rc, 0xffffff, 12);
+            p.glyphs_centered(&letter, icon_rc, 0xffffff, 13);
         }
 
         // Two lines of text.
